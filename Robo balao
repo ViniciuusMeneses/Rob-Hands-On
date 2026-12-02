@@ -1,0 +1,220 @@
+/*
+  ROBÔ ESTOURA-BALÃO — controle pelo celular via Wi-Fi
+  ----------------------------------------------------
+  Placa:   ESP32 DevKit (ESP32-WROOM-32)
+  Driver:  ponte H L298N (tire os jumpers ENA e ENB da placa)
+  Motores: 2 motores TT amarelos 3–6 V
+
+  Como funciona: a ESP32 cria uma rede Wi-Fi própria. O celular conecta nela,
+  abre http://192.168.4.1 no navegador e aparece um joystick na tela.
+  Não precisa instalar aplicativo, e funciona em Android e iPhone.
+
+  Segurança: só 1 celular pode se conectar por vez (ninguém "rouba" o controle),
+  e os motores param sozinhos se o celular parar de mandar comandos.
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+// ======================= CONFIGURAÇÃO =======================
+const char* WIFI_NOME  = "RoboBalao-01";  // troque o número para não confundir com outros robôs
+const char* WIFI_SENHA = "balao2026";     // mínimo de 8 caracteres
+const int   WIFI_CANAL = 6;               // 1, 6 ou 11 (mude se a conexão ficar ruim)
+
+// Ligações ESP32 -> L298N
+const int PIN_ENA = 25;  // velocidade do motor ESQUERDO (PWM)
+const int PIN_IN1 = 26;  // sentido do motor esquerdo
+const int PIN_IN2 = 27;
+const int PIN_ENB = 33;  // velocidade do motor DIREITO (PWM)
+const int PIN_IN3 = 18;  // sentido do motor direito
+const int PIN_IN4 = 19;
+const int PIN_LED = 2;   // LED azul da placa (pisca = esperando o celular)
+
+// Ajustes de pilotagem (mude depois do primeiro teste)
+const bool  INVERTER_ESQ = false;  // true se o motor esquerdo girar ao contrário
+const bool  INVERTER_DIR = false;  // true se o motor direito girar ao contrário
+const bool  TROCAR_LADOS = false;  // true se, ao virar para a esquerda, o robô virar para a direita
+const float AJUSTE_ESQ   = 1.00;   // diminua (ex.: 0.95) se o robô puxar para a DIREITA andando reto
+const float AJUSTE_DIR   = 1.00;   // diminua (ex.: 0.95) se o robô puxar para a ESQUERDA andando reto
+const int   PWM_MINIMO   = 90;     // 0–255: abaixo disso o motor TT nem sai do lugar
+const float GANHO_CURVA  = 0.80;   // 0.5 = curvas suaves · 1.0 = curvas bruscas
+const int   RAMPA_MS     = 150;    // tempo de 0 a 100% (evita pico de corrente e reset da ESP32)
+const int   FAILSAFE_MS  = 400;    // sem comando por esse tempo -> para os motores
+
+const int PWM_FREQ = 5000;  // Hz
+const int PWM_BITS = 8;     // 0–255
+const int CANAL_A  = 0;     // canais de PWM (usados só no núcleo ESP32 2.x)
+const int CANAL_B  = 1;
+// =============================================================
+
+// Compatível com o núcleo ESP32 2.x e 3.x da IDE Arduino
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  #define PWM_SETUP(pino, canal)   ledcAttach((pino), PWM_FREQ, PWM_BITS)
+  #define PWM_WRITE(pino, canal, duty) ledcWrite((pino), (duty))
+#else
+  #define PWM_SETUP(pino, canal)   do { ledcSetup((canal), PWM_FREQ, PWM_BITS); ledcAttachPin((pino), (canal)); } while (0)
+  #define PWM_WRITE(pino, canal, duty) ledcWrite((canal), (duty))
+#endif
+
+WebServer server(80);
+
+int cmdX = 0, cmdY = 0, cmdS = 70;   // joystick: -100..100 ; velocidade: 0..100
+unsigned long ultimoComando = 0;
+float atualEsq = 0, atualDir = 0;     // PWM aplicado agora (-255..255), com rampa
+unsigned long ultimoLoop = 0;
+
+// ---------------- página do controle (HTML + JS) ----------------
+const char PAGINA[] = R"HTML(<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Robô Estoura-Balão</title>
+<style>
+*{box-sizing:border-box;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#10131a;color:#e8eaee;font:16px system-ui,sans-serif;overflow:hidden;touch-action:none}
+main{height:100%;display:grid;grid-template-columns:1fr minmax(180px,34%);gap:12px;padding:12px}
+@media (orientation:portrait){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}}
+#pad{position:relative;align-self:center;justify-self:center;width:min(78vmin,420px);aspect-ratio:1;border-radius:50%;
+ background:radial-gradient(circle,#1d2430 0,#151a23 70%);border:3px solid #2c3442;touch-action:none}
+#pad:before,#pad:after{content:"";position:absolute;background:#2c3442}
+#pad:before{left:50%;top:8%;bottom:8%;width:2px}#pad:after{top:50%;left:8%;right:8%;height:2px}
+#knob{position:absolute;left:50%;top:50%;width:30%;height:30%;margin:-15% 0 0 -15%;border-radius:50%;
+ background:#c1121f;box-shadow:0 6px 18px #0008;z-index:1}
+aside{display:flex;flex-direction:column;gap:10px;justify-content:center}
+@media (orientation:portrait){aside{order:-1}}
+.vel{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+button{font:inherit;font-weight:600;min-height:52px;border:0;border-radius:10px;background:#232a36;color:#e8eaee}
+button.on{background:#0b4f8a}
+#parar{background:#c1121f;min-height:64px;font-size:20px}
+#st{font-size:14px;color:#9aa2ae;text-align:center}
+#st.ok{color:#6fdc8c}#st.erro{color:#ff7a7a}
+</style></head><body><main>
+<div id="pad"><div id="knob"></div></div>
+<aside>
+ <div class="vel">
+  <button data-s="45">Precisão</button><button data-s="70" class="on">Normal</button><button data-s="100">Turbo</button>
+ </div>
+ <button id="parar">PARAR</button>
+ <div id="st">conectando…</div>
+</aside></main>
+<script>
+{
+const pad=document.getElementById('pad'),knob=document.getElementById('knob'),st=document.getElementById('st');
+let x=0,y=0,s=70,dedo=null,ocupado=false,ultimo=0,enviado='',falhas=0;
+function desenha(){knob.style.transform='translate('+(x*1.15)+'%,'+(-y*1.15)+'%)';}
+function move(e){const r=pad.getBoundingClientRect(),R=r.width/2;
+ let dx=(e.clientX-r.left-R)/R,dy=(e.clientY-r.top-R)/R;const m=Math.hypot(dx,dy);
+ if(m>1){dx/=m;dy/=m;} x=Math.round(dx*100);y=Math.round(-dy*100);desenha();}
+function solta(e){if(e.pointerId===dedo){dedo=null;x=0;y=0;desenha();envia(true);}}
+pad.addEventListener('pointerdown',e=>{dedo=e.pointerId;pad.setPointerCapture(e.pointerId);move(e);});
+pad.addEventListener('pointermove',e=>{if(e.pointerId===dedo)move(e);});
+['pointerup','pointercancel','lostpointercapture'].forEach(t=>pad.addEventListener(t,solta));
+document.querySelectorAll('.vel button').forEach(b=>b.addEventListener('click',()=>{
+ s=+b.dataset.s;document.querySelectorAll('.vel button').forEach(o=>o.classList.toggle('on',o===b));}));
+document.getElementById('parar').addEventListener('pointerdown',()=>{dedo=null;x=0;y=0;desenha();envia(true);});
+function status(ok,ms){st.className=ok?'ok':'erro';st.textContent=ok?('conectado · '+ms+' ms'):'sem conexão com o robô';}
+async function envia(forcar){
+ const q='x='+x+'&y='+y+'&s='+s,agora=performance.now();
+ if(ocupado||(!forcar&&q===enviado&&agora-ultimo<150))return;
+ ocupado=true;const c=new AbortController(),t=setTimeout(()=>c.abort(),350);
+ try{await fetch('/c?'+q,{cache:'no-store',signal:c.signal});enviado=q;ultimo=performance.now();falhas=0;
+  status(true,Math.round(ultimo-agora));}
+ catch(err){if(++falhas>2)status(false);}
+ finally{clearTimeout(t);ocupado=false;}}
+setInterval(()=>{if(!document.hidden)envia(false);},40);
+}
+</script></body></html>)HTML";
+
+// ---------------- motores ----------------
+int paraPWM(float v) {               // v: -1..1  ->  -255..255 (respeitando o mínimo)
+  float a = fabs(v);
+  if (a < 0.03f) return 0;
+  if (a > 1.0f) a = 1.0f;
+  int duty = PWM_MINIMO + (int)((255 - PWM_MINIMO) * a);
+  return v > 0 ? duty : -duty;
+}
+
+void aplicaMotor(int pinPWM, int canal, int pinA, int pinB, int valor) {
+  (void)pinPWM; (void)canal;   // um dos dois não é usado, conforme a versão do núcleo
+  if (valor > 0)      { digitalWrite(pinA, HIGH); digitalWrite(pinB, LOW);  }
+  else if (valor < 0) { digitalWrite(pinA, LOW);  digitalWrite(pinB, HIGH); }
+  else                { digitalWrite(pinA, LOW);  digitalWrite(pinB, LOW);  }
+  PWM_WRITE(pinPWM, canal, abs(valor));
+}
+
+float aproxima(float atual, float alvo, float passo) {
+  // freia 3x mais rápido do que acelera
+  bool freando = (fabs(alvo) < fabs(atual)) || (alvo * atual < 0);
+  float p = freando ? passo * 3.0f : passo;
+  if (alvo > atual) return min(alvo, atual + p);
+  return max(alvo, atual - p);
+}
+
+// ---------------- servidor web ----------------
+void trataComando() {
+  if (server.hasArg("x")) cmdX = constrain(server.arg("x").toInt(), -100, 100);
+  if (server.hasArg("y")) cmdY = constrain(server.arg("y").toInt(), -100, 100);
+  if (server.hasArg("s")) cmdS = constrain(server.arg("s").toInt(), 0, 100);
+  ultimoComando = millis();
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(204);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_IN1, OUTPUT); pinMode(PIN_IN2, OUTPUT);
+  pinMode(PIN_IN3, OUTPUT); pinMode(PIN_IN4, OUTPUT);
+  pinMode(PIN_LED, OUTPUT);
+  PWM_SETUP(PIN_ENA, CANAL_A);
+  PWM_SETUP(PIN_ENB, CANAL_B);
+  aplicaMotor(PIN_ENA, CANAL_A, PIN_IN1, PIN_IN2, 0);
+  aplicaMotor(PIN_ENB, CANAL_B, PIN_IN3, PIN_IN4, 0);
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(WIFI_NOME, WIFI_SENHA, WIFI_CANAL, 0, 1);   // rede visível, no máximo 1 celular
+  WiFi.setSleep(false);                                    // menos atraso nos comandos
+
+  server.on("/", []() { server.send(200, "text/html; charset=utf-8", PAGINA); });
+  server.on("/c", trataComando);
+  server.onNotFound([]() { server.send(204); });
+  server.begin();
+
+  Serial.println();
+  Serial.print("Rede Wi-Fi: "); Serial.println(WIFI_NOME);
+  Serial.print("Abra no celular: http://"); Serial.println(WiFi.softAPIP());
+  ultimoLoop = millis();
+}
+
+void loop() {
+  server.handleClient();
+
+  unsigned long agora = millis();
+  unsigned long dt = agora - ultimoLoop;
+  ultimoLoop = agora;
+
+  float alvoEsq = 0, alvoDir = 0;
+  bool comCelular = (agora - ultimoComando) < (unsigned long)FAILSAFE_MS;
+  if (comCelular) {
+    float fx = cmdX / 100.0f * GANHO_CURVA;
+    float fy = cmdY / 100.0f;
+    float e = fy + fx, d = fy - fx;
+    float m = max(fabs(e), fabs(d));
+    if (m > 1.0f) { e /= m; d /= m; }
+    float esc = cmdS / 100.0f;
+    alvoEsq = paraPWM(e * esc * AJUSTE_ESQ);
+    alvoDir = paraPWM(d * esc * AJUSTE_DIR);
+    if (TROCAR_LADOS) { float t = alvoEsq; alvoEsq = alvoDir; alvoDir = t; }
+    if (INVERTER_ESQ) alvoEsq = -alvoEsq;
+    if (INVERTER_DIR) alvoDir = -alvoDir;
+  }
+
+  float passo = 255.0f * dt / RAMPA_MS;
+  atualEsq = aproxima(atualEsq, alvoEsq, passo);
+  atualDir = aproxima(atualDir, alvoDir, passo);
+  aplicaMotor(PIN_ENA, CANAL_A, PIN_IN1, PIN_IN2, (int)atualEsq);
+  aplicaMotor(PIN_ENB, CANAL_B, PIN_IN3, PIN_IN4, (int)atualDir);
+
+  // LED: aceso = celular no controle; piscando = esperando
+  digitalWrite(PIN_LED, comCelular ? HIGH : ((agora / 400) % 2));
+  delay(2);
+}
